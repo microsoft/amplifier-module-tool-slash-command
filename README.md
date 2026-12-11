@@ -121,9 +121,11 @@ shared-commands/
 ```
 
 **Precedence** (highest to lowest):
-1. Project commands (`.amplifier/commands/`)
-2. User commands (`~/.amplifier/commands/`)
+1. User commands (`~/.amplifier/commands/`)
+2. Project commands (`.amplifier/commands/`)
 3. Git URL commands (in order listed)
+
+Precedence applies to identical `(name, namespace)` pairs, including on reload.
 
 ## Command Format
 
@@ -149,6 +151,10 @@ disable-model-invocation: true    # Hide from LLM discovery (user-only command)
 - `$1`, `$2`, `$3`, ... - Individual positional arguments
 - `{{$1 or "default"}}` - Variable with fallback value
 
+Positional arguments use whitespace splitting, not shell quote parsing. Substitution
+is single-pass: variable-like text in an argument or fallback remains literal.
+Missing simple positional variables remain unchanged; fallbacks supply their default.
+
 ### Bash Execution
 
 Execute shell commands during template processing:
@@ -168,6 +174,48 @@ git log --oneline -5
 
 **Requires** `bash` in `allowed-tools`. See Granular Permissions for fine-grained control.
 
+User-scoped commands may run Bash when permitted by `allowed-tools`. Project and
+git-sourced commands cannot run Bash by default. A host can explicitly trust both
+workspace sources using module configuration:
+
+```yaml
+config:
+  trust_workspace: true
+```
+
+Only the Boolean `true` enables this setting; strings and other values do not.
+Set it only in host-controlled configuration, not a project-controlled settings layer.
+Trust is assigned by the loader, not frontmatter. Unknown sources cannot run Bash.
+Every command in a nested chain must be trusted; composition cannot increase trust.
+Trust never replaces the `allowed-tools` requirement.
+
+**Argument interpolation in Bash:** any Bash span containing template variables
+uses direct argv execution (`shell=False`). The original source is tokenized first;
+each variable becomes one exact argument value (or part of one token with affixes).
+Bare, single-quoted and double-quoted variables, fallbacks, empty values, Unicode,
+and multi-digit positions such as `$10` are supported. `$ARGUMENTS` is the entire
+argument string, not multiple argv entries. The executable must be literal.
+
+This argv subset supports one command, not scripts: shell operators, substitutions,
+expansions, comments, backslash escapes, assignments before the executable, and
+newlines are rejected with a warning, never retried through a shell. For this
+conservative subset the source characters `; & | < > ( )`, backticks, `$`, `\`,
+`* ? [ ] { } # !` are rejected even inside quotes (template variables are
+handled separately). Tilde forms are rejected unless the tilde follows a word
+character, `.`, `/` or `-` (so revision arguments such as `HEAD~1` still work).
+These characters in inserted argument values remain data.
+Shell keywords cannot select the executable. Placeholder-free commands with
+explicit unrestricted `bash` permission retain shell scripting and multiline support.
+
+Only Bash and composition syntax present in the original command template is
+executed. Arguments, included files, Bash output and child output cannot introduce
+additional Bash execution or command composition. File-reference expansion still
+applies to interpolated text and Bash output.
+
+Argument values can still be interpreted as options by the selected program.
+Command authors should use that program's argument validation and option separator
+where appropriate; direct argv execution does not validate program-specific options.
+
 ### File References
 
 Include file contents in templates:
@@ -179,6 +227,8 @@ Review this code:
 Compare with:
 @src/utils.py
 ```
+
+Argument-based file references such as `@$1` are supported.
 
 ### Command Composition
 
@@ -201,6 +251,9 @@ Summarize the project state above.
 
 Nested commands are executed and their output is substituted into the parent template.
 Maximum nesting depth: 5 levels (prevents infinite loops).
+Composition targets must be literal command names in the original template.
+Only the argument field is interpolated before being passed as data to the child.
+Composition is not discovered again in any replacement output.
 
 ## Granular Permissions
 
@@ -216,6 +269,13 @@ allowed-tools:
 **Pattern matching:**
 - `Bash(git add:*)` - Allows `git add .`, `git add -A`, `git add file.txt`
 - `Bash(ls:*)` - Allows `ls`, `ls -la`, `ls /path`
+- Patterns match complete argv prefix tokens: `Bash(git status:*)` does not
+  match `git status-other`. Only an exact trailing `:*` is removed; empty
+  patterns do not allow execution.
+- Patterned commands use the same single-command argv subset described above,
+  even without variables. The authorized argv is executed directly with no shell.
+- Explicit unrestricted `bash` permits static shell scripts, but does not bypass
+  source trust or the argv-only rules for argument interpolation.
 
 **Security:**
 - Commands not matching any pattern are **blocked**
@@ -462,7 +522,7 @@ pytest --cov=amplifier_module_tool_slash_command
 ### Validation
 
 ```bash
-amplifier-core validate tool .
+amplifier-core validate tool amplifier_module_tool_slash_command
 ```
 
 ## Roadmap

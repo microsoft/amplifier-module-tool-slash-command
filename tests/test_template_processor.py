@@ -3,6 +3,8 @@
 import asyncio
 import tempfile
 from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import Mock
 
 import pytest
 
@@ -208,3 +210,151 @@ class TestProcessedTemplateResult:
         assert result.bash_commands_executed == 3
         assert result.files_included == 2
         assert len(result.warnings) == 1
+
+
+@pytest.fixture
+def subprocess_run(monkeypatch):
+    run = Mock(return_value=CompletedProcess([], 0, stdout="done", stderr=""))
+    monkeypatch.setattr(
+        "amplifier_module_tool_slash_command.template_processor.subprocess.run", run
+    )
+    return run
+
+
+@pytest.mark.parametrize("permission", ["bash", "Bash(printf:*)"])
+@pytest.mark.parametrize(
+    ("source", "args", "expected"),
+    [
+        ("printf %s $ARGUMENTS", "hello world", ["printf", "%s", "hello world"]),
+        ("printf %s '$ARGUMENTS'", "one ' two", ["printf", "%s", "one ' two"]),
+        ('printf %s "$ARGUMENTS"', 'one " two', ["printf", "%s", 'one " two']),
+        ("printf %s $ARGUMENTS", "", ["printf", "%s", ""]),
+        ("printf %s $1", "café 京都", ["printf", "%s", "café"]),
+        ("printf %s $10", "a b c d e f g h i 京都", ["printf", "%s", "京都"]),
+        ('printf %s {{$1 or "hello world"}}', "", ["printf", "%s", "hello world"]),
+        ('printf %s \'{{$1 or ""}}\'', "", ["printf", "%s", ""]),
+        ('printf %s "pre-$1/$2-post"', "one two", ["printf", "%s", "pre-one/two-post"]),
+        ("printf %s $ARGUMENTS", "$1 $ARGUMENTS", ["printf", "%s", "$1 $ARGUMENTS"]),
+        ("printf %s $1", '"two words"', ["printf", "%s", '"two']),
+        ("printf %s $ARGUMENTS", "a; | $(printf note)\n'\"`", [
+            "printf", "%s", "a; | $(printf note)\n'\"`",
+        ]),
+        ("printf %s $2", "", ["printf", "%s", "$2"]),
+        ('printf %s {{$1 or "$ARGUMENTS"}}', "", ["printf", "%s", "$ARGUMENTS"]),
+        ("printf %s SLASH'ARG0END' $1", "note", [
+            "printf", "%s", "SLASHARG0END", "note",
+        ]),
+    ],
+)
+async def test_bash_interpolation_uses_exact_argv(
+    tmp_path, subprocess_run, permission, source, args, expected
+):
+    processor = TemplateProcessor(working_dir=tmp_path)
+    result = await processor.process(f"!`{source}`", [permission], args=args)
+    assert result.bash_commands_executed == 1
+    assert result.warnings is None
+    subprocess_run.assert_called_once_with(
+        expected, shell=False, capture_output=True, text=True,
+        timeout=30, cwd=str(tmp_path),
+    )
+
+
+@pytest.mark.parametrize("permission", ["bash", "Bash(printf:*)"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "$1 note", "pre$1 note", '"$ARGUMENTS" note',
+        '{{$1 or "printf"}} note', "printf $1; printf note",
+        "printf $1 && printf note", "printf $1 | printf note",
+        "printf $1 > note", "printf $1\nprintf note", "printf $1 $HOME",
+        "printf $1 $(printf note)", "printf $1 `printf note`",
+        "printf $1 *", "printf $1 ~", "printf $1 ${VALUE}",
+        "printf $1 # note", "printf $1\\\n", "printf '$1",
+        "VALUE=one printf $1", "if printf $1", "printf $1 {a,b}",
+    ],
+)
+async def test_interpolated_unsupported_source_never_executes(
+    tmp_path, subprocess_run, permission, source
+):
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        f"!```\n{source}\n```", [permission], args="note"
+    )
+    assert result.bash_commands_executed == 0
+    assert result.warnings
+    assert "[Command blocked:" in result.content
+    subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("source", "allowed"),
+    [
+        ("printf note", True), ('printf "hello world"', True),
+        ("printf-other note", False), ("printf note; printf other", False),
+        ("printf note\nprintf other", False), ("printf $HOME", False),
+        ("printf $(printf note)", False), ("printf note | printf other", False),
+        ("printf note > other", False), ("printf note\n", False),
+    ],
+)
+async def test_patterned_static_bash_is_argv_only(
+    tmp_path, subprocess_run, source, allowed
+):
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        f"!```\n{source}\n```", ["Bash(printf:*)"]
+    )
+    assert result.bash_commands_executed == int(allowed)
+    if allowed:
+        assert subprocess_run.call_args.kwargs["shell"] is False
+        assert subprocess_run.call_args.args[0] in (
+            ["printf", "note"], ["printf", "hello world"],
+        )
+    else:
+        assert result.warnings
+        subprocess_run.assert_not_called()
+
+
+async def test_original_bash_offsets_and_output_are_not_rescanned(tmp_path, subprocess_run):
+    processor = TemplateProcessor(working_dir=tmp_path)
+    later = "!`printf note`"
+    subprocess_run.side_effect = [
+        CompletedProcess([], 0, stdout=later, stderr=""),
+        CompletedProcess([], 0, stdout=later, stderr=""),
+        CompletedProcess([], 0, stdout="last", stderr=""),
+    ]
+    result = await processor.process(
+        f"!```\nprintf first\n``` / {later} / {later}", ["bash"]
+    )
+    assert result.content == f"{later} / {later} / last"
+    assert result.bash_commands_executed == 3
+    assert [call.args[0] for call in subprocess_run.call_args_list] == [
+        "printf first", "printf note", "printf note",
+    ]
+    assert all(call.kwargs["shell"] is True for call in subprocess_run.call_args_list)
+
+
+async def test_arguments_do_not_supply_bash_spans(tmp_path, subprocess_run):
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        "$ARGUMENTS", ["bash"], args="!`printf note`"
+    )
+    assert result.content == "!`printf note`"
+    assert result.bash_commands_executed == 0
+    subprocess_run.assert_not_called()
+
+
+async def test_unrestricted_static_multiline_retains_shell(tmp_path, subprocess_run):
+    source = "printf first\nprintf second"
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        f"!```\n{source}\n```", ["bash"]
+    )
+    assert result.bash_commands_executed == 1
+    assert subprocess_run.call_args.args == (source,)
+    assert subprocess_run.call_args.kwargs["shell"] is True
+
+
+async def test_interpolation_real_argv_roundtrip(tmp_path):
+    value = 'hello "quoted" café; $1'
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        '!`printf %s "$ARGUMENTS"`', ["Bash(printf:*)"], args=value
+    )
+    assert result.content == value
+    assert result.bash_commands_executed == 1
+    assert result.warnings is None

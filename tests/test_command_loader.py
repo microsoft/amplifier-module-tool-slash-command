@@ -77,8 +77,8 @@ Personal content
     assert commands[0].name == "personal"
 
 
-def test_project_commands_override_user(loader, tmp_path):
-    """Test that project commands take precedence over user commands."""
+def test_user_commands_override_project(loader, tmp_path):
+    """Test that user commands take precedence over project commands."""
     project_dir = tmp_path / "project"
     user_dir = tmp_path / "user"
     
@@ -101,9 +101,10 @@ User content
     
     commands = loader.discover_commands(project_dir=project_dir, user_dir=user_dir)
     
-    # Should only have one command (project wins)
+    # Should only have one command (user wins)
     assert len(commands) == 1
-    assert commands[0].metadata.description == "Project version"
+    assert commands[0].metadata.description == "User version"
+    assert commands[0].scope == "user"
 
 
 def test_discover_with_namespaces(loader, tmp_path):
