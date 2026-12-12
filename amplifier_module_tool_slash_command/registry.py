@@ -33,8 +33,8 @@ class CommandRegistry:
         """Discover and load all commands from standard locations and git URLs.
 
         Priority order (highest to lowest):
-        1. Project commands (.amplifier/commands/)
-        2. User commands (~/.amplifier/commands/)
+        1. User commands (~/.amplifier/commands/)
+        2. Project commands (.amplifier/commands/)
         3. Git URL commands (declared in bundle config)
 
         Args:

@@ -33,7 +33,7 @@ class ParsedCommand:
     template: str
     source_file: Path
     namespace: str | None = None
-    scope: str = "user"
+    scope: str = "unknown"
 
 
 class CommandParser:
@@ -45,6 +45,10 @@ class CommandParser:
     )
     VARIABLE_PATTERN = re.compile(r"\{\{(\$\d+|\$ARGUMENTS)\s+or\s+\"([^\"]*)\"\}\}")
     SIMPLE_VARIABLE_PATTERN = re.compile(r"\$(\d+|\bARGUMENTS\b)")
+    INTERPOLATION_PATTERN = re.compile(
+        r'\{\{(?P<fallback_var>\$\d+|\$ARGUMENTS)\s+or\s+"(?P<default>[^"]*)"\}\}'
+        r'|\$(?P<simple_var>\d+|\bARGUMENTS\b)'
+    )
 
     def parse_file(
         self, file_path: Path, namespace: str | None = None
@@ -169,47 +173,20 @@ class CommandParser:
         Returns:
             Template with variables substituted
         """
-        # Split arguments (simple space-split for now)
+        return self.INTERPOLATION_PATTERN.sub(
+            lambda match: self.variable_value(match, args), template
+        )
+
+    @staticmethod
+    def variable_value(match: re.Match, args: str) -> str:
+        """Resolve one original placeholder without expanding its value again."""
+        fallback = match.group("fallback_var")
+        name = fallback[1:] if fallback else match.group("simple_var")
+        default = match.group("default") if fallback else match.group(0)
+        if name == "ARGUMENTS":
+            return args if args or not fallback else default
         arg_list = args.split() if args else []
-
-        # First pass: Handle {{$N or "default"}} syntax
-        def replace_with_fallback(match):
-            var_name = match.group(1)
-            default = match.group(2)
-
-            if var_name == "$ARGUMENTS":
-                return args if args else default
-
-            # Extract position number
-            pos_match = re.match(r"\$(\d+)", var_name)
-            if pos_match:
-                pos = int(pos_match.group(1))
-                # 1-indexed positions
-                if pos > 0 and pos <= len(arg_list):
-                    return arg_list[pos - 1]
-                return default
-
-            return match.group(0)  # Leave unchanged if unrecognized
-
-        result = self.VARIABLE_PATTERN.sub(replace_with_fallback, template)
-
-        # Second pass: Handle simple $ARGUMENTS and $N
-        def replace_simple(match):
-            var_name = match.group(1)
-
-            if var_name == "ARGUMENTS":
-                return args
-
-            # Positional argument
-            try:
-                pos = int(var_name)
-                if pos > 0 and pos <= len(arg_list):
-                    return arg_list[pos - 1]
-            except ValueError:
-                pass
-
-            return match.group(0)  # Leave unchanged
-
-        result = self.SIMPLE_VARIABLE_PATTERN.sub(replace_simple, result)
-
-        return result
+        pos = int(name)
+        if 0 < pos <= len(arg_list):
+            return arg_list[pos - 1]
+        return default

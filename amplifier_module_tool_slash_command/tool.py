@@ -231,7 +231,9 @@ async def mount(coordinator: Any, config: dict[str, Any]) -> Any:
         # Continue mounting even if command loading fails
 
     # Create executor and tool
-    executor = CommandExecutor(registry, coordinator)
+    executor = CommandExecutor(
+        registry, coordinator, trust_workspace=config.get("trust_workspace") is True
+    )
     tool = SlashCommandTool(registry, executor)
 
     # Register the tool using the class instance

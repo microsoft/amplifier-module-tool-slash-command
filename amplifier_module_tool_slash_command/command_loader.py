@@ -30,7 +30,7 @@ class CommandLoader:
         1. Project commands: <project>/.amplifier/commands/
         2. User commands: ~/.amplifier/commands/
 
-        Project commands take precedence over user commands.
+        User commands take precedence over project commands.
 
         Args:
             project_dir: Project root (uses cwd if None)
@@ -53,38 +53,19 @@ class CommandLoader:
         # Track command names to handle precedence
         seen_commands: set[tuple[str, str | None]] = set()
 
-        # Load project commands first (higher precedence)
-        if project_commands_dir.exists():
-            logger.debug(f"Scanning project commands: {project_commands_dir}")
-            project_commands = self._load_from_directory(
-                project_commands_dir, scope="project"
-            )
-            for cmd in project_commands:
-                key = (cmd.name, cmd.namespace)
-                commands.append(cmd)
-                seen_commands.add(key)
-            logger.info(
-                f"Loaded {len(project_commands)} project command(s) from {project_commands_dir}"
-            )
-
-        # Load user commands (lower precedence)
-        if user_commands_dir.exists():
-            logger.debug(f"Scanning user commands: {user_commands_dir}")
-            user_commands = self._load_from_directory(user_commands_dir, scope="user")
-            for cmd in user_commands:
+        # First discovered (name, namespace) wins.
+        for directory, scope in (
+            (user_commands_dir, "user"),
+            (project_commands_dir, "project"),
+        ):
+            loaded = 0
+            for cmd in self._load_from_directory(directory, scope=scope):
                 key = (cmd.name, cmd.namespace)
                 if key not in seen_commands:
                     commands.append(cmd)
                     seen_commands.add(key)
-                else:
-                    logger.debug(
-                        f"Skipping user command '{cmd.name}' (namespace: {cmd.namespace}) - "
-                        f"overridden by project command"
-                    )
-            logger.info(
-                f"Loaded {len([c for c in user_commands if (c.name, c.namespace) not in seen_commands])} "
-                f"user command(s) from {user_commands_dir}"
-            )
+                    loaded += 1
+            logger.info(f"Loaded {loaded} {scope} command(s) from {directory}")
 
         return commands
 
@@ -111,8 +92,8 @@ class CommandLoader:
                 # Load command file
                 try:
                     parsed = self.parser.parse_file(item, namespace=namespace)
-                    # Attach scope for display purposes
-                    parsed.scope = scope  # type: ignore[attr-defined]
+                    # Provenance comes from discovery, never command frontmatter.
+                    parsed.scope = scope
                     commands.append(parsed)
                     logger.debug(
                         f"Loaded command: /{parsed.name} ({scope}"

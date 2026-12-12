@@ -159,3 +159,24 @@ Content
     
     with pytest.raises(ValueError, match="Invalid YAML"):
         parser.parse_file(file_path)
+
+
+@pytest.mark.parametrize(
+    ("template", "args", "expected"),
+    [
+        ('$1 $2', '$2 value', '$2 value'),
+        ('{{$1 or "$2"}}', '', '$2'),
+        ('{{$1 or "default"}}', '$ARGUMENTS', '$ARGUMENTS'),
+        ('$ARGUMENTS', '$1 $ARGUMENTS', '$1 $ARGUMENTS'),
+        ('$10 $1', 'a b c d e f g h i j', 'j a'),
+    ],
+)
+def test_substitution_is_single_pass(parser, template, args, expected):
+    assert parser.substitute_variables(template, args) == expected
+
+
+def test_parser_does_not_assign_source_trust(parser, temp_command_file):
+    path = temp_command_file(
+        "---\ndescription: Example\nscope: user\ntrust_workspace: true\n---\nText"
+    )
+    assert parser.parse_file(path).scope == "unknown"
