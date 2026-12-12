@@ -8,10 +8,10 @@ max-chars: 12000
 Review the following code changes:
 
 ## Changes
-!`git diff {{$1 or "HEAD"}} 2>/dev/null || echo "No changes to review"`
+!`git diff HEAD -- {{$1 or "."}}`
 
 ## Staged Changes
-!`git diff --cached {{$1 or ""}} 2>/dev/null`
+!`git diff --cached -- {{$1 or "."}}`
 
 Please review these changes for:
 1. **Correctness** - Any bugs or logic errors?

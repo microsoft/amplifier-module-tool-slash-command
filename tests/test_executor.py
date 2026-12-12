@@ -1,14 +1,20 @@
 """Regression tests for loader provenance and original-template execution."""
 
 import json
+import re
+import subprocess
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import Mock
 
 import pytest
 
+from amplifier_module_tool_slash_command.command_loader import CommandLoader
+from amplifier_module_tool_slash_command.executor import CommandExecutor
 from amplifier_module_tool_slash_command.git_fetcher import GitCommandFetcher
-from amplifier_module_tool_slash_command.parser import CommandMetadata, ParsedCommand
+from amplifier_module_tool_slash_command.parser import CommandMetadata, CommandParser, ParsedCommand
+from amplifier_module_tool_slash_command.registry import CommandRegistry
+from amplifier_module_tool_slash_command.template_processor import TemplateProcessor
 from amplifier_module_tool_slash_command.tool import mount
 
 
@@ -319,3 +325,216 @@ async def test_unknown_ancestor_cannot_gain_user_trust(sources, subprocess_run):
     assert result.bash_commands_executed == 0
     assert result.warnings
     subprocess_run.assert_not_called()
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEV_COMMANDS = REPO_ROOT / "examples" / "commands" / "dev"
+
+
+def interpolated_shipped_bash():
+    """Survey examples, bundle content and README, not copied command fixtures."""
+    paths = [REPO_ROOT / "README.md"]
+    for directory in ("examples", "bundle"):
+        paths.extend(sorted((REPO_ROOT / directory).rglob("*.md")))
+    for path in paths:
+        for index, span in enumerate(TemplateProcessor.BASH_PATTERN.finditer(path.read_text())):
+            source = span.group("block") or span.group("inline")
+            if CommandParser.INTERPOLATION_PATTERN.search(source):
+                yield pytest.param(
+                    path, index, id=f"{path.relative_to(REPO_ROOT)}:bash-{index}"
+                )
+
+
+@pytest.mark.parametrize(("path", "span_index"), list(interpolated_shipped_bash()))
+@pytest.mark.parametrize("args", ["", "note;literal", "--output=note"])
+async def test_shipped_interpolated_bash_uses_expected_argv(
+    tmp_path, subprocess_run, path, span_index, args
+):
+    span = list(TemplateProcessor.BASH_PATTERN.finditer(path.read_text()))[span_index]
+    # These vectors describe argv, not copies of the shipped template sources.
+    expected = {
+        ("file-review.md", 0): ["git", "log", "--oneline", "-5", "--", args or "$1"],
+        ("file-review.md", 1): [
+            "git", "log", "-1", "--format=%an - %ae on %ad", "--", args or "$1",
+        ],
+        ("diff-review.md", 0): ["git", "diff", "HEAD", "--", args or "."],
+        ("diff-review.md", 1): ["git", "diff", "--cached", "--", args or "."],
+        ("context-dump.md", 3): [
+            "find", ".", "-maxdepth", args or "2", "-type", "f",
+        ],
+    }[(path.name, span_index)]
+    result = await TemplateProcessor(working_dir=tmp_path).process(
+        span.group(0), ["bash"], args=args, include_files=False
+    )
+    assert result.warnings is None
+    assert result.bash_commands_executed == 1
+    subprocess_run.assert_called_once_with(
+        expected, shell=False, capture_output=True, text=True,
+        timeout=30, cwd=str(tmp_path),
+    )
+
+
+@pytest.fixture
+def shipped_dev_executor(tmp_path):
+    coordinator = Coordinator()
+    registry = CommandRegistry(coordinator)
+    for command in CommandLoader()._load_from_directory(DEV_COMMANDS, scope="project"):
+        registry.add_command(command)
+    return CommandExecutor(registry, coordinator, working_dir=tmp_path, trust_workspace=True)
+
+
+@pytest.fixture
+def git_example(tmp_path, monkeypatch):
+    # Keep fixture commits independent of contributor identity and signing config.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    real_run = subprocess.run
+
+    def git(*argv):
+        return real_run(
+            ["git", *argv], cwd=tmp_path, shell=False, check=True,
+            capture_output=True, text=True,
+        )
+
+    git("init", "--quiet")
+    git("config", "user.name", "fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("config", "commit.gpgsign", "false")
+    for filename in ("README.md", "note.txt", "--output=note", "unrelated.md"):
+        (tmp_path / filename).write_text(f"original {filename}\n")
+    git("add", "--", ".")
+    git("commit", "--quiet", "-m", "initial-files")
+    for filename in ("README.md", "note.txt", "--output=note"):
+        (tmp_path / filename).write_text(f"current {filename}\n")
+    git("add", "--", ".")
+    git("commit", "--quiet", "-m", "update-reviewed-files")
+    (tmp_path / "unrelated.md").write_text("unrelated history\n")
+    git("add", "--", "unrelated.md")
+    git("commit", "--quiet", "-m", "unrelated-only")
+    return git
+
+
+@pytest.fixture
+def real_subprocess_run(monkeypatch):
+    run = Mock(wraps=subprocess.run)
+    monkeypatch.setattr(
+        "amplifier_module_tool_slash_command.template_processor.subprocess.run", run
+    )
+    return run
+
+
+@pytest.mark.parametrize("filename", ["README.md", "note.txt", "--output=note"])
+async def test_shipped_file_review_real_git(
+    tmp_path, git_example, shipped_dev_executor, real_subprocess_run, filename
+):
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = await shipped_dev_executor.execute_full("file-review", filename)
+    assert result.bash_commands_executed == 2
+    assert "initial-files" in result.prompt
+    assert "update-reviewed-files" in result.prompt
+    assert "unrelated-only" not in result.prompt
+    assert "fixture - fixture@example.invalid on " in result.prompt
+    assert "[Command " not in result.prompt
+    assert [call.args[0] for call in real_subprocess_run.call_args_list] == [
+        ["git", "log", "--oneline", "-5", "--", filename],
+        ["git", "log", "-1", "--format=%an - %ae on %ad", "--", filename],
+    ]
+    assert all(call.kwargs["shell"] is False for call in real_subprocess_run.call_args_list)
+    # Existing file-reference syntax excludes '='; argv history still uses the full path.
+    expected_warnings = ["File not found: @example.invalid"]
+    if filename == "--output=note":
+        expected_warnings.insert(0, "File not found: @--output")
+        assert result.files_included == 0
+    else:
+        assert result.files_included == 1
+        assert f"current {filename}" in result.prompt
+    assert result.warnings == expected_warnings
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert not (tmp_path / "note").exists()
+
+
+@pytest.mark.parametrize("args", ["", "note.txt", "--output=note"])
+async def test_shipped_diff_review_real_git(
+    tmp_path, git_example, shipped_dev_executor, real_subprocess_run, args
+):
+    # Fixture setup uses its saved subprocess runner, not the execution spy.
+    for filename in ("README.md", "note.txt", "--output=note", "unrelated.md"):
+        (tmp_path / filename).write_text(f"staged {filename}\n")
+    git_example("add", "--", ".")
+    for filename in ("README.md", "note.txt", "--output=note", "unrelated.md"):
+        with (tmp_path / filename).open("a") as file:
+            file.write(f"unstaged {filename}\n")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    result = await shipped_dev_executor.execute_full("diff-review", args)
+    assert result.warnings is None
+    assert result.bash_commands_executed == 2
+    changes, staged = result.prompt.split("## Staged Changes")
+    for filename in ([args] if args else ["README.md", "note.txt", "--output=note", "unrelated.md"]):
+        assert f"+unstaged {filename}" in changes
+        assert f"+staged {filename}" in changes
+        assert f"+staged {filename}" in staged
+        assert f"+unstaged {filename}" not in staged
+    if args:
+        assert "unrelated.md" not in result.prompt
+    assert [call.args[0] for call in real_subprocess_run.call_args_list] == [
+        ["git", "diff", "HEAD", "--", args or "."],
+        ["git", "diff", "--cached", "--", args or "."],
+    ]
+    assert all(call.kwargs["shell"] is False for call in real_subprocess_run.call_args_list)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert not (tmp_path / "note").exists()
+
+
+@pytest.mark.parametrize("depth", ["", "1", "2"])
+async def test_shipped_context_depth_real_find(
+    tmp_path, shipped_dev_executor, monkeypatch, depth
+):
+    (tmp_path / "root.bin").write_text("root")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (nested / "child.txt").write_text("child")
+    (nested / "deeper").mkdir()
+    (nested / "deeper" / "grandchild.py").write_text("grandchild")
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if isinstance(command, list):
+            assert command == ["find", ".", "-maxdepth", depth or "2", "-type", "f"]
+            assert kwargs["shell"] is False
+            return real_run(command, **kwargs)
+        # Do not run static environment/package commands.
+        return CompletedProcess(command, 0, stdout="static context", stderr="")
+
+    spy = Mock(side_effect=run)
+    monkeypatch.setattr(
+        "amplifier_module_tool_slash_command.template_processor.subprocess.run", spy
+    )
+    result = await shipped_dev_executor.execute_full("context-dump", depth)
+    assert result.warnings is None
+    assert result.bash_commands_executed == 5
+    assert "./root.bin" in result.prompt
+    assert ("./nested/child.txt" in result.prompt) is (depth != "1")
+    assert "./nested/deeper/grandchild.py" not in result.prompt
+    assert sum(isinstance(call.args[0], list) for call in spy.call_args_list) == 1
+
+
+async def test_readme_file_review_composition(
+    git_example, shipped_dev_executor, real_subprocess_run
+):
+    readme = (REPO_ROOT / "README.md").read_text()
+    snippet = re.search(r"\*\*Command composition:\*\*\n```markdown\n(.*?)\n```", readme, re.S)
+    assert snippet is not None
+    template = snippet.group(1).split("---", 2)[-1].strip()
+    assert "/file-review README.md" in template
+    shipped_dev_executor.registry.add_command(ParsedCommand(
+        "readme-composition", CommandMetadata("README composition example"),
+        template, REPO_ROOT / "README.md", scope="project",
+    ))
+    result = await shipped_dev_executor.execute_full("readme-composition")
+    assert result.bash_commands_executed == 2
+    assert result.files_included == 1
+    assert "current README.md" in result.prompt
+    assert "update-reviewed-files" in result.prompt
+    assert "/file-review README.md" not in result.prompt
+    assert not any("blocked" in warning.lower() for warning in result.warnings or [])
+    assert all(call.kwargs["shell"] is False for call in real_subprocess_run.call_args_list)

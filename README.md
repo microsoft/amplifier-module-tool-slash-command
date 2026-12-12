@@ -185,6 +185,8 @@ config:
 
 Only the Boolean `true` enables this setting; strings and other values do not.
 Set it only in host-controlled configuration, not a project-controlled settings layer.
+The `user_dir` setting must also be host-controlled: it selects the home directory
+whose `.amplifier/commands/` entries are loaded as trusted user commands.
 Trust is assigned by the loader, not frontmatter. Unknown sources cannot run Bash.
 Every command in a nested chain must be trusted; composition cannot increase trust.
 Trust never replaces the `allowed-tools` requirement.

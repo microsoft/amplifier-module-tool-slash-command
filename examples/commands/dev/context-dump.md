@@ -17,7 +17,10 @@ Here's the current project context:
 !`git branch --show-current 2>/dev/null || echo "N/A"`
 
 ## Directory Structure
-!`find . -maxdepth {{$1 or "2"}} -type f -name "*.py" -o -type f -name "*.md" -o -type f -name "*.yaml" 2>/dev/null | head -30 | sort`
+Lists all files up to the requested depth (default: 2), without extension filtering
+or sorting. The command's `max-chars` budget truncates the overall context if needed.
+
+!`find . -maxdepth {{$1 or "2"}} -type f`
 
 ## Python Environment
 !`python --version 2>/dev/null && pip list 2>/dev/null | head -10 || echo "No Python env"`
