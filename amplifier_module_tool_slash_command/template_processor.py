@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .parser import CommandParser
 from .permissions import (
-    GranularPermission,
-    is_bash_command_allowed,
     parse_permissions,
+    split_argv_source,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,9 @@ class TemplateProcessor:
 
     # Pattern for bash block: !```\ncommand\n```
     BASH_BLOCK_PATTERN = re.compile(r"!```\n(.*?)\n```", re.DOTALL)
+    BASH_PATTERN = re.compile(
+        r"!```\n(?P<block>.*?)\n```|!`(?!``)(?P<inline>[^`]+)`", re.DOTALL
+    )
 
     # Pattern for file references: @path/to/file
     FILE_REF_PATTERN = re.compile(r"@([\w./-]+)")
@@ -67,6 +70,10 @@ class TemplateProcessor:
         template: str,
         allowed_tools: list[str] | None = None,
         include_files: bool = True,
+        *,
+        args: str = "",
+        bash_trusted: bool = True,
+        process_bash: bool = True,
     ) -> ProcessedTemplate:
         """Process a template with bash execution and file references.
 
@@ -76,6 +83,9 @@ class TemplateProcessor:
                 - "bash" - Allow all bash commands
                 - "Bash(git add:*)" - Allow only commands starting with 'git add'
             include_files: Whether to process @file references
+            args: Argument data for single-pass interpolation
+            bash_trusted: Whether the executor trusts the entire source chain
+            process_bash: False for original text outside executable spans
 
         Returns:
             ProcessedTemplate with substitutions applied
@@ -84,40 +94,53 @@ class TemplateProcessor:
         bash_count = 0
         file_count = 0
 
-        result = template
-
-        # Parse permissions (supports both simple and granular)
+        parser = CommandParser()
         permissions = parse_permissions(allowed_tools)
         bash_permissions = [p for p in permissions if p.tool == "bash"]
-        bash_allowed = len(bash_permissions) > 0
+        unrestricted = any(p.pattern is None for p in bash_permissions)
 
-        # Process bash blocks first (multi-line)
-        if self.BASH_BLOCK_PATTERN.search(result):
-            if bash_allowed:
-                result, count, block_warnings = await self._process_bash_blocks(
-                    result, bash_permissions
-                )
-                bash_count += count
-                warnings.extend(block_warnings)
+        # Enumerate both forms once from the original source. Replacements are
+        # data, including when they contain other template syntax.
+        parts: list[str] = []
+        cursor = 0
+        matches = self.BASH_PATTERN.finditer(template) if process_bash else ()
+        for match in matches:
+            parts.append(parser.substitute_variables(template[cursor:match.start()], args))
+            command = match.group("block")
+            if command is None:
+                command = match.group("inline")
+            reason = None
+            executable: str | list[str] = command
+            if bash_trusted is not True:
+                reason = "Command source is not trusted for Bash execution"
+            elif not bash_permissions:
+                reason = "bash not in allowed-tools"
             else:
-                warnings.append(
-                    "Template contains bash blocks but 'bash' not in allowed-tools. "
-                    "Add 'allowed-tools: [bash]' to frontmatter to enable execution."
-                )
+                try:
+                    if parser.INTERPOLATION_PATTERN.search(command):
+                        executable = self._interpolate_argv(command, args)
+                    elif not unrestricted:
+                        executable = split_argv_source(command)
+                    if isinstance(executable, list) and not any(
+                        p.allows_argv(executable) for p in bash_permissions
+                    ):
+                        reason = "Command does not match allowed patterns"
+                except ValueError as exc:
+                    reason = str(exc)
 
-        # Process inline bash commands
-        if self.BASH_INLINE_PATTERN.search(result):
-            if bash_allowed:
-                result, count, inline_warnings = await self._process_bash_inline(
-                    result, bash_permissions
-                )
-                bash_count += count
-                warnings.extend(inline_warnings)
+            if reason:
+                warnings.append(f"Bash command blocked: {reason}")
+                # Retain source when permission is absent for compatibility.
+                if bash_trusted is True and not bash_permissions:
+                    parts.append(parser.substitute_variables(match.group(0), args))
+                else:
+                    parts.append(f"[Command blocked: {reason}]")
             else:
-                warnings.append(
-                    "Template contains inline bash (!`) but 'bash' not in allowed-tools. "
-                    "Add 'allowed-tools: [bash]' to frontmatter to enable execution."
-                )
+                parts.append(await self._execute_bash(executable))
+                bash_count += 1
+            cursor = match.end()
+        parts.append(parser.substitute_variables(template[cursor:], args))
+        result = "".join(parts)
 
         # Process file references
         if include_files and self.FILE_REF_PATTERN.search(result):
@@ -132,81 +155,33 @@ class TemplateProcessor:
             warnings=warnings if warnings else None,
         )
 
-    async def _process_bash_blocks(
-        self, template: str, permissions: list[GranularPermission]
-    ) -> tuple[str, int, list[str]]:
-        """Process !``` bash blocks with permission checking.
+    @staticmethod
+    def _interpolate_argv(command: str, args: str) -> list[str]:
+        """Tokenize original source, then insert exact values as token data."""
+        parser = CommandParser()
+        prefix = "SLASHARG"
+        # shlex joins adjacent quoted/unquoted pieces of a token.
+        unquoted_source = command.replace("'", "").replace('"', "")
+        while prefix in unquoted_source:
+            prefix += "X"
+        values: dict[str, str] = {}
 
-        Args:
-            template: Template containing bash blocks
-            permissions: List of bash permissions to check against
+        def mark(match: re.Match) -> str:
+            marker = f"{prefix}{len(values)}END"
+            values[marker] = parser.variable_value(match, args)
+            return marker
 
-        Returns:
-            Tuple of (processed template, execution count, warnings)
-        """
-        count = 0
-        warnings: list[str] = []
+        marked = parser.INTERPOLATION_PATTERN.sub(mark, command)
+        argv = split_argv_source(marked)
+        marker_pattern = re.compile("|".join(map(re.escape, values)))
+        if marker_pattern.search(argv[0]):
+            raise ValueError("A literal executable is required; placeholders cannot select it")
+        return [
+            marker_pattern.sub(lambda match: values[match.group(0)], token)
+            for token in argv
+        ]
 
-        async def replace_block(match: re.Match) -> str:
-            nonlocal count
-            command = match.group(1).strip()
-
-            # Check granular permissions
-            allowed, reason = is_bash_command_allowed(command, permissions)
-            if not allowed:
-                warnings.append(f"Bash command blocked: {command[:50]}... - {reason}")
-                return f"[Command blocked: {reason}]"
-
-            output = await self._execute_bash(command)
-            count += 1
-            return output
-
-        # Process each match
-        result = template
-        for match in list(self.BASH_BLOCK_PATTERN.finditer(template)):
-            replacement = await replace_block(match)
-            result = result.replace(match.group(0), replacement, 1)
-
-        return result, count, warnings
-
-    async def _process_bash_inline(
-        self, template: str, permissions: list[GranularPermission]
-    ) -> tuple[str, int, list[str]]:
-        """Process inline !`command` patterns with permission checking.
-
-        Args:
-            template: Template containing inline bash commands
-            permissions: List of bash permissions to check against
-
-        Returns:
-            Tuple of (processed template, execution count, warnings)
-        """
-        count = 0
-        warnings: list[str] = []
-
-        async def replace_inline(match: re.Match) -> str:
-            nonlocal count
-            command = match.group(1).strip()
-
-            # Check granular permissions
-            allowed, reason = is_bash_command_allowed(command, permissions)
-            if not allowed:
-                warnings.append(f"Bash command blocked: {command[:50]}... - {reason}")
-                return f"[Command blocked: {reason}]"
-
-            output = await self._execute_bash(command)
-            count += 1
-            return output
-
-        # Process each match
-        result = template
-        for match in list(self.BASH_INLINE_PATTERN.finditer(template)):
-            replacement = await replace_inline(match)
-            result = result.replace(match.group(0), replacement, 1)
-
-        return result, count, warnings
-
-    async def _execute_bash(self, command: str) -> str:
+    async def _execute_bash(self, command: str | list[str]) -> str:
         """Execute a bash command and return output.
 
         Args:
@@ -226,7 +201,7 @@ class TemplateProcessor:
                 None,
                 lambda: subprocess.run(
                     command,
-                    shell=True,
+                    shell=isinstance(command, str),
                     capture_output=True,
                     text=True,
                     timeout=self.timeout,

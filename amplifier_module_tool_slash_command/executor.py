@@ -8,7 +8,7 @@ from typing import Any
 
 from .parser import CommandParser, ParsedCommand
 from .registry import CommandRegistry
-from .template_processor import TemplateProcessor
+from .template_processor import ProcessedTemplate, TemplateProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +42,8 @@ class CommandExecutor:
     # Does not match: //escaped, URLs like http://
     COMMAND_PATTERN = re.compile(
         r"(?<![:/])/"  # Not preceded by : or / (avoid URLs and escapes)
-        r"([\w-]+(?::[\w-]+)?)"  # Command name, optionally with namespace
-        r"(?:\s+(.+?))?$",  # Optional arguments (to end of line)
+        r"([\w-]+(?::[\w-]+)*)"  # Literal command name and optional namespace
+        r"(?:[ \t]+([^\r\n]*))?$",  # Arguments only, never the next line
         re.MULTILINE,
     )
 
@@ -52,6 +52,7 @@ class CommandExecutor:
         registry: CommandRegistry,
         coordinator: Any,
         working_dir: Path | None = None,
+        trust_workspace: bool = False,
     ):
         """Initialize executor.
 
@@ -64,6 +65,7 @@ class CommandExecutor:
         self.coordinator = coordinator
         self.parser = CommandParser()
         self.working_dir = working_dir or Path.cwd()
+        self.trust_workspace = trust_workspace is True
         self.template_processor = TemplateProcessor(
             coordinator=coordinator,
             working_dir=self.working_dir,
@@ -102,6 +104,7 @@ class CommandExecutor:
         namespace: str | None = None,
         process_advanced: bool = True,
         _depth: int = 0,
+        _bash_trusted: bool = True,
     ) -> ExecutionResult:
         """Execute a custom command with full result details.
 
@@ -138,36 +141,28 @@ class CommandExecutor:
             f"(namespace: {namespace or 'none'}, args: {args[:50]}{'...' if len(args) > 50 else ''})"
         )
 
-        # Step 1: Substitute variables in template
-        try:
-            substituted = self.parser.substitute_variables(command.template, args)
-        except Exception as e:
-            raise ValueError(f"Template substitution failed: {e}") from e
-
-        # Step 2: Process advanced features (bash, file refs) if enabled
+        scope = command.scope
+        source_trusted = scope == "user" or (
+            self.trust_workspace
+            and isinstance(scope, str)
+            and (scope == "project" or (scope.startswith("git:") and len(scope) > 4))
+        )
+        bash_trusted = _bash_trusted is True and source_trusted
         warnings: list[str] = []
         bash_count = 0
         files_count = 0
 
         if process_advanced:
-            processed = await self.template_processor.process(
-                substituted,
-                allowed_tools=command.metadata.allowed_tools,
-                include_files=True,
+            processed = await self._process_template(
+                command, args, _depth, bash_trusted
             )
             substituted = processed.content
             bash_count = processed.bash_commands_executed
             files_count = processed.files_included
             if processed.warnings:
                 warnings.extend(processed.warnings)
-
-        # Step 3: Process command composition (nested /command calls)
-        if process_advanced:
-            substituted, comp_warnings = await self._process_composition(
-                substituted, _depth
-            )
-            if comp_warnings:
-                warnings.extend(comp_warnings)
+        else:
+            substituted = self.parser.substitute_variables(command.template, args)
 
         # Step 4: Validate tool restrictions if specified
         if command.metadata.allowed_tools:
@@ -239,79 +234,78 @@ class CommandExecutor:
 
         return truncated.rstrip() + truncation_msg
 
-    async def _process_composition(
-        self, content: str, depth: int
-    ) -> tuple[str, list[str]]:
-        """Process nested /command invocations in content.
-
-        Args:
-            content: Template content that may contain /command calls
-            depth: Current recursion depth
-
-        Returns:
-            Tuple of (processed content, warnings)
-        """
+    async def _process_template(
+        self, command: ParsedCommand, args: str, depth: int, bash_trusted: bool
+    ) -> ProcessedTemplate:
+        """Compose original spans only; no substituted output is executable."""
+        content = command.template
         warnings: list[str] = []
+        parts: list[str] = []
+        bash_count = 0
+        files_count = 0
+        cursor = 0
+        bash_spans = list(self.template_processor.BASH_PATTERN.finditer(content))
+        spans = [(match.start(), "bash", match) for match in bash_spans]
+        for match in self.COMMAND_PATTERN.finditer(content):
+            # Slash syntax inside a Bash span belongs to that original span.
+            if not any(span.start() <= match.start() < span.end() for span in bash_spans):
+                spec = match.group(1).rsplit(":", 1)
+                name = spec[-1]
+                namespace = spec[0] if len(spec) == 2 else None
+                if self.registry.get_command(name, namespace):
+                    spans.append((match.start(), "composition", match))
 
-        # Find all /command patterns
-        matches = list(self.COMMAND_PATTERN.finditer(content))
-        if not matches:
-            return content, warnings
+        async def process_fragment(fragment: str, *, process_bash: bool = False) -> None:
+            nonlocal bash_count, files_count
+            processed = await self.template_processor.process(
+                fragment, command.metadata.allowed_tools,
+                args=args, bash_trusted=bash_trusted,
+                process_bash=process_bash,
+            )
+            parts.append(processed.content)
+            bash_count += processed.bash_commands_executed
+            files_count += processed.files_included
+            warnings.extend(processed.warnings or [])
 
-        logger.debug(f"Found {len(matches)} nested command(s) at depth {depth}")
-
-        # Process matches in reverse order to preserve positions
-        result = content
-        for match in reversed(matches):
+        for start, kind, match in sorted(spans, key=lambda span: span[0]):
+            # A composition argument field is data, even if it contains the
+            # beginning of a Bash span. Never rediscover spans in the remainder.
+            if start < cursor:
+                continue
+            await process_fragment(content[cursor:start])
+            cursor = match.end()
+            if kind == "bash":
+                await process_fragment(match.group(0), process_bash=True)
+                continue
             command_spec = match.group(1)
-            args = match.group(2) or ""
-
-            # Parse namespace:command if present
             if ":" in command_spec:
-                namespace, command_name = command_spec.split(":", 1)
+                namespace, command_name = command_spec.rsplit(":", 1)
             else:
                 namespace = None
                 command_name = command_spec
 
-            # Check if command exists
-            cmd = self.registry.get_command(command_name, namespace)
-            if not cmd:
-                # Not a valid command - leave as-is (might be intentional text)
-                logger.debug(f"Skipping /{command_spec} - not a registered command")
-                continue
-
-            logger.info(
-                f"Executing nested command: /{command_spec} (depth={depth + 1})"
-            )
-
             try:
-                # Execute nested command with incremented depth
                 nested_result = await self.execute_full(
                     command_name,
-                    args.strip(),
+                    self.parser.substitute_variables(match.group(2) or "", args),
                     namespace,
                     process_advanced=True,
                     _depth=depth + 1,
+                    _bash_trusted=bash_trusted,
                 )
-
-                # Replace the /command with its output
-                result = (
-                    result[: match.start()]
-                    + nested_result.prompt
-                    + result[match.end() :]
+                parts.append(nested_result.prompt)
+                bash_count += nested_result.bash_commands_executed
+                files_count += nested_result.files_included
+                warnings.extend(
+                    f"[/{command_spec}] {w}" for w in nested_result.warnings or []
                 )
-
-                # Propagate warnings
-                if nested_result.warnings:
-                    warnings.extend(
-                        f"[/{command_spec}] {w}" for w in nested_result.warnings
-                    )
-
             except ValueError as e:
                 warnings.append(f"Failed to execute /{command_spec}: {e}")
-                # Leave the original /command in place on error
-
-        return result, warnings
+                parts.append(self.parser.substitute_variables(match.group(0), args))
+        await process_fragment(content[cursor:])
+        return ProcessedTemplate(
+            "".join(parts), bash_count, files_count, warnings or None
+        )
 
     def _validate_tool_restrictions(self, command: ParsedCommand) -> None:
         """Validate that command's tool restrictions are compatible with session.

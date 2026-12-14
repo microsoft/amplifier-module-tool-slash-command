@@ -7,7 +7,30 @@ Supports Claude Code-style granular permissions like:
 """
 
 import re
+import shlex
 from dataclasses import dataclass
+
+
+def split_argv_source(command: str) -> list[str]:
+    """Accept a conservative single-command subset, not shell script syntax.
+
+    Check source before shlex removes quotes. Reserved characters are rejected
+    even when quoted; argument placeholder values are inserted only afterwards.
+    """
+    if re.search(r"[\n\r;&|<>()`$\\*?\[\]{}#!\x00]|(?<![\w./-])~", command):
+        raise ValueError("Unsupported shell syntax in argv command")
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError(f"Invalid argv command: {exc}") from exc
+    if not argv or not argv[0]:
+        raise ValueError("A literal executable is required")
+    if re.match(r"^[A-Za-z_]\w*=", argv[0]) or argv[0] in {
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do",
+        "done", "case", "esac", "in", "function", "select", "time",
+    }:
+        raise ValueError("Unsupported shell syntax in argv command")
+    return argv
 
 
 @dataclass
@@ -39,17 +62,27 @@ class GranularPermission:
             # No pattern = allow all commands for this tool
             return True
 
-        # Convert glob pattern to regex
-        # "git add:*" means "command starts with 'git add'"
-        # The ":*" suffix is the glob wildcard
-        pattern_base = self.pattern.rstrip(":*").rstrip("*").rstrip(":")
+        try:
+            return self.allows_argv(split_argv_source(command))
+        except ValueError:
+            return False
 
-        # Check if command starts with the pattern
-        return command.strip().startswith(pattern_base)
+    def allows_argv(self, argv: list[str]) -> bool:
+        """Match complete prefix tokens against the argv that will execute."""
+        if self.tool.lower() != "bash" or not argv:
+            return False
+        if self.pattern is None:
+            return True
+        base = self.pattern.removesuffix(":*")
+        try:
+            prefix = split_argv_source(base)
+        except ValueError:
+            return False
+        return argv[:len(prefix)] == prefix
 
 
 # Regex to parse "Tool(pattern)" syntax
-GRANULAR_PATTERN = re.compile(r"^(\w+)(?:\(([^)]+)\))?$")
+GRANULAR_PATTERN = re.compile(r"^(\w+)(?:\(([^)]*)\))?$")
 
 
 def parse_permission(spec: str) -> GranularPermission:

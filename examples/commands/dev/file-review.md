@@ -13,10 +13,10 @@ Review this file with its history context:
 @$1
 
 ### Recent Changes (last 5 commits)
-!`git log --oneline -5 -- "$1" 2>/dev/null || echo "No git history for this file"`
+!`git log --oneline -5 -- "$1"`
 
 ### Last Modified By
-!`git log -1 --format="%an <%ae> on %ad" -- "$1" 2>/dev/null || echo "Unknown"`
+!`git log -1 --format='%an - %ae on %ad' -- "$1"`
 
 Please analyze:
 1. Code quality and structure

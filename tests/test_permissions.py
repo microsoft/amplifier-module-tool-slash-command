@@ -132,6 +132,33 @@ class TestGranularPermissionAllowsCommand:
         perm = GranularPermission(tool="bash", pattern="git add:*")
         assert perm.allows_command("  git add .")
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git status-other", "git status; printf note",
+            "git status && printf note", "git status | printf note",
+            "git status > note", "git status\nprintf note",
+            "git status $(printf note)", "git status `printf note`",
+            "git status $HOME", "git status *", "git status # note",
+            "git status\\\n", "git status (printf note)",
+        ],
+    )
+    def test_token_prefix_rejects_other_source_forms(self, command):
+        assert not GranularPermission("bash", "git status:*").allows_command(command)
+
+    @pytest.mark.parametrize("pattern", ["", ":*", "*", "printf*", "printf:", "printf:**"])
+    def test_only_exact_suffix_is_removed(self, pattern):
+        assert not GranularPermission("bash", pattern).allows_command("printf note")
+
+    def test_quoted_prefix_tokens(self):
+        permission = GranularPermission("bash", 'printf "hello world":*')
+        assert permission.allows_command('printf "hello world" extra')
+        assert not permission.allows_command('printf hello world extra')
+        assert permission.allows_argv(["printf", "hello world", "extra"])
+
+    def test_empty_permission_pattern_is_not_unrestricted(self):
+        assert not parse_permission("Bash()").allows_command("printf note")
+
 
 class TestIsBashCommandAllowed:
     """Tests for is_bash_command_allowed function."""
